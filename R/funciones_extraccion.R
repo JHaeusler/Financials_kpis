@@ -1,127 +1,100 @@
-library(pdftools)
-library(tesseract)
-library(stringr)
-library(dplyr)
-
-#' Leer texto de todas las páginas (usa pdf_text si es digital o OCR si es escaneado)
-obtener_texto_pdf <- function(ruta_pdf, usar_ocr_forzado = FALSE) {
-  textos <- pdf_text(ruta_pdf)
-  n_pag <- length(textos)
-  motor_es <- tesseract("spa")
-  
-  sapply(seq_len(n_pag), function(i) {
-    txt <- str_trim(textos[i])
-    # Si la página tiene menos de 80 caracteres o se fuerza OCR, aplicar Tesseract
-    if (usar_ocr_forzado || nchar(txt) < 80) {
-      # Renderizar página a 300 DPI para mejor precisión en números
-      img_path <- tempfile(fileext = ".png")
-      pdf_convert(ruta_pdf, format = "png", pages = i, dpi = 300, filenames = img_path, verbose = FALSE)
-      txt_ocr <- ocr(img_path, engine = motor_es)
-      unlink(img_path)
-      return(txt_ocr)
-    } else {
-      return(textos[i])
-    }
-  })
-}
-
-#' Limpiar y convertir strings numéricos financieros a numeric
-#' Maneja: (1.234), 1,234(), puntos o comas de miles y signos negativos
-limpiar_numero_fin <- function(x) {
-  if (is.null(x) || length(x) == 0) return(NA_real_)
-  x <- str_trim(as.character(x))
-  
-  es_negativo <- str_detect(x, "^\\(.*\\)$|\\(\\)$|^-")
-  x_limpio <- str_replace_all(x, "[^0-9.,]", "")
-  x_limpio[x_limpio == ""] <- NA_character_
-  
-  # Eliminar separadores de miles (puntos y comas)
-  x_num <- str_replace_all(x_limpio, "[.,]", "")
-  val <- suppressWarnings(as.numeric(x_num))
-  
-  val <- ifelse(!is.na(val) & es_negativo, -abs(val), val)
-  return(val)
-}
-
-#' Identificar automáticamente qué estado financiero está en cada página
-identificar_paginas_eeff <- function(ruta_pdf, usar_ocr_forzado = FALSE) {
-  paginas_texto <- obtener_texto_pdf(ruta_pdf, usar_ocr_forzado)
-  n_pag <- length(paginas_texto)
-  
-  clasificacion <- sapply(paginas_texto, function(txt) {
-    txt_lower <- tolower(txt)
-    if (str_detect(txt_lower, "situaci[oó]n financiera|balance general|total activo")) {
-      "Estado de Situación Financiera"
-    } else if (str_detect(txt_lower, "otros resultados integrales|otro resultado integral")) {
-      "Otros Resultados Integrales"
-    } else if (str_detect(txt_lower, "estado de resultados|utilidad bruta|ganancia bruta")) {
-      "Estado de Resultados"
-    } else if (str_detect(txt_lower, "cambios en el patrimonio|super[aá]vit por revaluaci[oó]n")) {
-      "Estado de Cambios en el Patrimonio"
-    } else if (str_detect(txt_lower, "flujos? de efectivo|actividades de operaci[oó]n")) {
-      "Estado de Flujo de Efectivo"
-    } else {
-      "Notas / Otro Reporte"
-    }
-  })
-  
-  data.frame(
-    Pagina = seq_len(n_pag),
-    Tipo_Estado = unname(clasificacion),
-    Caracteres = nchar(paginas_texto),
-    stringsAsFactors = FALSE
-  )
-}
-
-#' Extraer líneas de una página como tabla básica (Cuenta | Valores detectados)
+#' Extraer líneas de una página como tabla estructurada (tipo CSV)
+#' Funciona tanto con texto digital como con salida de OCR (un solo espacio entre columnas)
 extraer_tabla_pagina <- function(texto_pagina) {
   lineas <- str_split(texto_pagina, "\\n")[[1]]
   lineas <- str_trim(lineas)
+  # Quitar líneas vacías y barras verticales residuales del OCR
+  lineas <- str_replace_all(lineas, "\\|", " ")
+  lineas <- str_trim(lineas)
   lineas <- lineas[lineas != ""]
   
+  # Patrón para detectar números financieros: (1.234.567), 1,234,567, 1234567, 123(), -123, etc.
+  patron_num <- "\\(?-?[0-9]{1,3}(?:[.,][0-9]{3})+(?:[.,][0-9]{1,2})?\\)?|\\(?-?[0-9]+\\)?\\s*\\(\\)|(?<=\\s)-?[0-9]{1,3}$"
+  
+  # Buscar la fila que probablemente tenga los años (2020-2026) para usarlos de guía
+  fila_anios <- lineas[str_detect(lineas, "\\b202[0-9]\\b")]
+  encabezados_anio <- if (length(fila_anios) > 0) {
+    unique(str_extract_all(fila_anios[1], "\\b202[0-9]\\b")[[1]])
+  } else {
+    character(0)
+  }
+  
   filas <- lapply(lineas, function(ln) {
-    # Separar por 2 o más espacios (o tabulaciones)
-    partes <- str_split(ln, "\\s{2,}|\\t+")[[1]]
-    partes <- str_trim(partes)
-    partes <- partes[partes != ""]
+    # Normalizar espacios múltiples
+    ln_clean <- str_squish(ln)
     
-    # Si el OCR juntó la cuenta y los números con un solo espacio, separar por el final
-    if (length(partes) == 1) {
-      # Buscar patrones numéricos al final de la línea
-      nums <- str_extract_all(ln, "\\(?[0-9]{1,3}([.,][0-9]{3})+\\)?|\\(?[0-9]+\\)?")[[1]]
-      if (length(nums) >= 1) {
-        # Quitar los números extraídos para dejar el nombre de la cuenta
-        cuenta <- str_trim(str_remove(ln, paste0(nums[1], ".*$")))
-        partes <- c(cuenta, nums)
+    # Buscar todos los bloques numéricos al final de la línea (de derecha a izquierda)
+    # Separar en tokens por espacio
+    tokens <- str_split(ln_clean, " ")[[1]]
+    n_tok <- length(tokens)
+    
+    # Identificar desde la derecha cuáles tokens son cifras financieras
+    es_cifra <- sapply(tokens, function(tk) {
+      # Es cifra si contiene solo dígitos, puntos, comas, paréntesis o signo menos, y al menos 1 dígito
+      str_detect(tk, "^\\(?-?[0-9][0-9.,]*\\)?$|^\\(?[0-9][0-9.,]*\\(\\)?$") &&
+        # Ignorar si es solo un número suelto de nota (1 o 2 dígitos) cuando está muy a la izquierda
+        !str_detect(tk, "^\\.$")
+    })
+    
+    # Recorrer de derecha a izquierda para capturar las columnas de valores
+    idx_valores <- integer(0)
+    for (i in seq(n_tok, 1, by = -1)) {
+      if (es_cifra[i]) {
+        idx_valores <- c(i, idx_valores)
+        if (length(idx_valores) == 3) break # Máximo 3 columnas de periodos/notas
+      } else {
+        # Si ya encontramos valores y nos topamos con texto, paramos
+        if (length(idx_valores) > 0) break
       }
     }
     
-    if (length(partes) >= 2) {
-      cuenta <- partes[1]
-      vals_raw <- partes[-1]
-      
-      v1 <- if (length(vals_raw) >= 1) vals_raw[length(vals_raw)] else NA_character_
-      v2 <- if (length(vals_raw) >= 2) vals_raw[length(vals_raw) - 1] else NA_character_
-      v3 <- if (length(vals_raw) >= 3) vals_raw[length(vals_raw) - 2] else NA_character_
-      
-      data.frame(
-        Cuenta = cuenta,
-        Col_A_Raw = v3,
-        Col_B_Raw = v2,
-        Col_C_Raw = v1,
-        Col_A_Num = limpiar_numero_fin(v3),
-        Col_B_Num = limpiar_numero_fin(v2),
-        Col_C_Num = limpiar_numero_fin(v1),
-        stringsAsFactors = FALSE
-      )
-    } else {
-      NULL
+    # Si no encontró cifras al final, ignorar líneas de solo texto/títulos muy largos o firmas
+    if (length(idx_valores) == 0) {
+      return(NULL)
     }
+    
+    # Separar el nombre de la cuenta (todo lo que está antes del primer valor)
+    primer_idx <- idx_valores[1]
+    cuenta <- if (primer_idx > 1) {
+      paste(tokens[1:(primer_idx - 1)], collapse = " ")
+    } else {
+      ""
+    }
+    
+    # Quitar posibles números de nota pegados al final del nombre de la cuenta (ej. "Inventarios 14")
+    cuenta <- str_trim(str_remove(cuenta, "\\s+\\d{1,3}(\\s+\\d{1,3})*$"))
+    
+    # Extraer valores raw
+    vals <- tokens[idx_valores]
+    
+    # Alinear siempre a la derecha (Col_C = último periodo, Col_B = penúltimo, Col_A = antepenúltimo)
+    v3 <- vals[length(vals)]
+    v2 <- if (length(vals) >= 2) vals[length(vals) - 1] else NA_character_
+    v1 <- if (length(vals) >= 3) vals[length(vals) - 2] else NA_character_
+    
+    # Filtrar filas basura donde la cuenta quedó vacía o es solo un año/página
+    if (nchar(cuenta) < 2) return(NULL)
+    
+    data.frame(
+      Cuenta = cuenta,
+      Col_A_Raw = v1,
+      Col_B_Raw = v2,
+      Col_C_Raw = v3,
+      Col_A_Num = limpiar_numero_fin(v1),
+      Col_B_Num = limpiar_numero_fin(v2),
+      Col_C_Num = limpiar_numero_fin(v3),
+      stringsAsFactors = FALSE
+    )
   })
   
   resultado <- bind_rows(filas)
+  
   if (nrow(resultado) == 0) {
-    return(data.frame(Mensaje = "No se detectaron columnas en esta página."))
+    return(data.frame(
+      Cuenta = "No se detectaron filas con formato numérico",
+      Col_A_Num = NA_real_, Col_B_Num = NA_real_, Col_C_Num = NA_real_
+    ))
   }
+  
   return(resultado)
 }

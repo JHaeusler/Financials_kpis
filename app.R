@@ -2,34 +2,41 @@ library(shiny)
 library(bslib)
 library(DT)
 library(pdftools)
+library(tesseract)
 library(stringr)
 library(dplyr)
+library(openxlsx)
 
-# Cargar funciones de extracción
+# Cargar funciones de extracción (versión híbrida con OCR)
 source("R/funciones_extraccion.R")
 
 ui <- page_navbar(
-  title = "Análisis Financiero",
+  title = "Análisis Financiero LSE",
   theme = bs_theme(bootswatch = "flatly", primary = "#1B365D"),
   
-  # Pestaña 1: Cargue de información
+  # Pestaña 1: Ingesta y Extracción
   nav_panel(
-    title = "1. Cargue de información",
+    title = "1. Ingesta y Extracción",
     icon = icon("file-pdf"),
     layout_sidebar(
       sidebar = sidebar(
-        width = 320,
+        width = 300,
         title = "Cargar Reporte",
         fileInput(
           "archivo_pdf",
-          "Seleccione el PDF de Estados Financieros:",
+          "PDF de Estados Financieros:",
           accept = c(".pdf"),
           buttonLabel = "Buscar PDF...",
-          placeholder = "Ningún archivo seleccionado"
+          placeholder = "Ningún archivo"
+        ),
+        checkboxInput(
+          "forzar_ocr",
+          "Forzar lectura OCR (PDF escaneado)",
+          value = FALSE
         ),
         selectInput(
           "escala",
-          "Escala de las cifras:",
+          "Escala de cifras:",
           choices = c("Unidades", "Miles (COP/USD)", "Millones (COP/USD)"),
           selected = "Miles (COP/USD)"
         ),
@@ -43,26 +50,45 @@ ui <- page_navbar(
         uiOutput("selector_pagina_ui"),
         actionButton(
           "btn_procesar",
-          "Extraer Tabla de la Página",
+          "Extraer Tabla",
           class = "btn-primary w-100",
-          icon = icon("cogs")
+          icon = icon("table")
+        ),
+        hr(),
+        checkboxInput(
+          "mostrar_raw",
+          "Mostrar columnas originales (Raw)",
+          value = FALSE
         )
       ),
       
-      # Panel principal
+      # Panel principal amplio
       card(
-        card_header("Resumen de Páginas Detectadas en el PDF"),
-        DTOutput("tabla_paginas")
-      ),
-      card(
+        full_screen = TRUE,
         card_header(
-          "Tabla Extraída (Doble clic en una celda para corregir valores)"
+          class = "d-flex justify-content-between align-items-center",
+          span("Tabla Extraída (Doble clic en cualquier celda para editar)"),
+          div(
+            downloadButton("btn_descargar_xlsx", "Descargar Excel (.xlsx)", class = "btn-success btn-sm me-2"),
+            downloadButton("btn_descargar_csv", "Descargar CSV (.csv)", class = "btn-outline-secondary btn-sm")
+          )
         ),
         DTOutput("tabla_extraida")
       ),
-      card(
-        card_header("Vista Previa de Texto Crudo (Referencia)"),
-        verbatimTextOutput("texto_crudo")
+      
+      # Detalles secundarios colapsados para no quitar visual a la tabla
+      accordion(
+        open = FALSE,
+        accordion_panel(
+          title = "Resumen de páginas detectadas en el PDF",
+          icon = icon("list"),
+          DTOutput("tabla_paginas")
+        ),
+        accordion_panel(
+          title = "Vista previa de texto crudo (Referencia)",
+          icon = icon("align-left"),
+          verbatimTextOutput("texto_crudo")
+        )
       )
     )
   ),
@@ -75,24 +101,50 @@ ui <- page_navbar(
   nav_panel(title = "6. Flujos y Ciclo de Vida", icon = icon("sync-alt"), p("Próximamente: Etapas del ciclo de vida y FCL."))
 )
 
-
-
-#### Server ----
 server <- function(input, output, session) {
   
-  # Detectar páginas al cargar el PDF
-  info_paginas <- reactive({
+  # 1. Leer todo el PDF una sola vez
+  textos_pdf <- reactive({
     req(input$archivo_pdf)
-    identificar_paginas_eeff(input$archivo_pdf$datapath)
+    withProgress(message = "Procesando PDF...", detail = "Si es escaneado, el OCR puede tardar unos segundos.", value = 0.3, {
+      obtener_texto_pdf(input$archivo_pdf$datapath, usar_ocr_forzado = input$forzar_ocr)
+    })
+  })
+  
+  # 2. Clasificar páginas
+  info_paginas <- reactive({
+    req(textos_pdf())
+    txts <- textos_pdf()
+    n_pag <- length(txts)
+    
+    clasificacion <- sapply(txts, function(txt) {
+      txt_lower <- tolower(txt)
+      if (str_detect(txt_lower, "situaci[oó]n financiera|balance general|total activo")) {
+        "Estado de Situación Financiera"
+      } else if (str_detect(txt_lower, "otros resultados integrales|otro resultado integral")) {
+        "Otros Resultados Integrales"
+      } else if (str_detect(txt_lower, "estado de resultados|utilidad bruta|ganancia bruta")) {
+        "Estado de Resultados"
+      } else if (str_detect(txt_lower, "cambios en el patrimonio|super[aá]vit por revaluaci[oó]n")) {
+        "Estado de Cambios en el Patrimonio"
+      } else if (str_detect(txt_lower, "flujos? de efectivo|actividades de operaci[oó]n")) {
+        "Estado de Flujo de Efectivo"
+      } else {
+        "Notas / Otro Reporte"
+      }
+    })
+    
+    data.frame(
+      Pagina = seq_len(n_pag),
+      Tipo_Estado = unname(clasificacion),
+      Caracteres = nchar(txts),
+      stringsAsFactors = FALSE
+    )
   })
   
   output$tabla_paginas <- renderDT({
     req(info_paginas())
-    datatable(
-      info_paginas(),
-      options = list(pageLength = 5, dom = 't'),
-      rownames = FALSE
-    )
+    datatable(info_paginas(), options = list(pageLength = 10, dom = 't'), rownames = FALSE)
   })
   
   # Selector dinámico de página
@@ -103,38 +155,101 @@ server <- function(input, output, session) {
     selectInput("pagina_sel", "Página a extraer:", choices = choices_list)
   })
   
-  # Guardar tabla extraída en un reactiveVal para permitir edición manual
+  # Guardar tabla extraída completa
   datos_tabla <- reactiveVal(NULL)
   
   observeEvent(input$btn_procesar, {
-    req(input$archivo_pdf, input$pagina_sel)
-    df_ext <- extraer_tabla_pagina(input$archivo_pdf$datapath, as.numeric(input$pagina_sel))
+    req(textos_pdf(), input$pagina_sel)
+    idx <- as.numeric(input$pagina_sel)
+    df_ext <- extraer_tabla_pagina(textos_pdf()[idx])
     datos_tabla(df_ext)
   })
   
-  # Renderizar tabla editable
-  output$tabla_extraida <- renderDT({
+  # Vista limpia de la tabla (oculta columnas Raw si el usuario no las marca)
+  tabla_mostrar <- reactive({
     req(datos_tabla())
-    datatable(
-      datos_tabla(),
-      editable = TRUE,
-      options = list(pageLength = 20, scrollX = TRUE),
-      rownames = FALSE
-    )
+    df <- datos_tabla()
+    if (!input$mostrar_raw && all(c("Cuenta", "Col_A_Num", "Col_B_Num", "Col_C_Num") %in% names(df))) {
+      df %>%
+        select(Cuenta, Col_A_Num, Col_B_Num, Col_C_Num) %>%
+        rename(
+          `Columna 1` = Col_A_Num,
+          `Columna 2` = Col_B_Num,
+          `Columna 3` = Col_C_Num
+        )
+    } else {
+      df
+    }
   })
   
-  # Actualizar valores si el usuario edita una celda
+  # Renderizar tabla amplia y legible
+  output$tabla_extraida <- renderDT({
+    req(tabla_mostrar())
+    df <- tabla_mostrar()
+    
+    dt <- datatable(
+      df,
+      editable = TRUE,
+      rownames = FALSE,
+      class = "compact stripe hover cell-border",
+      options = list(
+        pageLength = 50,
+        scrollX = TRUE,
+        scrollY = "55vh",
+        dom = "Bfrtip"
+      )
+    )
+    
+    # Formatear columnas numéricas con separadores de miles
+    cols_num <- names(df)[sapply(df, is.numeric)]
+    if (length(cols_num) > 0) {
+      dt <- dt %>% formatCurrency(cols_num, currency = "", digits = 0, mark = ".", dec.mark = ",")
+    }
+    dt
+  })
+  
+  # Actualizar valores cuando el usuario edita una celda
   observeEvent(input$tabla_extraida_cell_edit, {
     info <- input$tabla_extraida_cell_edit
     df <- datos_tabla()
-    df[info$row, info$col + 1] <- DT::coerceValue(info$value, df[info$row, info$col + 1])
+    
+    # Mapear índice de columna si las columnas Raw están ocultas
+    col_target <- if (!input$mostrar_raw && all(c("Cuenta", "Col_A_Num", "Col_B_Num", "Col_C_Num") %in% names(df))) {
+      c("Cuenta", "Col_A_Num", "Col_B_Num", "Col_C_Num")[info$col + 1]
+    } else {
+      names(df)[info$col + 1]
+    }
+    
+    df[info$row, col_target] <- DT::coerceValue(info$value, df[info$row, col_target])
     datos_tabla(df)
   })
   
-  # Vista previa de texto crudo de la página seleccionada
+  # Descargar en Excel (.xlsx)
+  output$btn_descargar_xlsx <- downloadHandler(
+    filename = function() {
+      paste0("estado_financiero_pag", input$pagina_sel, "_", Sys.Date(), ".xlsx")
+    },
+    content = function(file) {
+      req(tabla_mostrar())
+      openxlsx::write.xlsx(tabla_mostrar(), file, asTable = TRUE)
+    }
+  )
+  
+  # Descargar en CSV (.csv)
+  output$btn_descargar_csv <- downloadHandler(
+    filename = function() {
+      paste0("estado_financiero_pag", input$pagina_sel, "_", Sys.Date(), ".csv")
+    },
+    content = function(file) {
+      req(tabla_mostrar())
+      write.csv2(tabla_mostrar(), file, row.names = FALSE, fileEncoding = "UTF-8")
+    }
+  )
+  
+  # Vista previa de texto crudo
   output$texto_crudo <- renderText({
-    req(input$archivo_pdf, input$pagina_sel)
-    pdf_text(input$archivo_pdf$datapath)[as.numeric(input$pagina_sel)]
+    req(textos_pdf(), input$pagina_sel)
+    textos_pdf()[as.numeric(input$pagina_sel)]
   })
 }
 
