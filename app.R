@@ -7,7 +7,7 @@ library(stringr)
 library(dplyr)
 library(openxlsx)
 
-# Cargar funciones de extracción (versión híbrida con OCR)
+# Cargar funciones de extracción (versión híbrida con OCR y limpieza de ruido)
 source("R/funciones_extraccion.R")
 
 ui <- page_navbar(
@@ -62,32 +62,44 @@ ui <- page_navbar(
         )
       ),
       
-      # Panel principal amplio
+      # Ventana principal amplia y expandible para la tabla
       card(
         full_screen = TRUE,
+        height = "72vh",
         card_header(
           class = "d-flex justify-content-between align-items-center",
-          span("Tabla Extraída (Doble clic en cualquier celda para editar)"),
+          span(strong("Tabla Extraída"), " — Doble clic en cualquier celda para editar"),
           div(
-            downloadButton("btn_descargar_xlsx", "Descargar Excel (.xlsx)", class = "btn-success btn-sm me-2"),
-            downloadButton("btn_descargar_csv", "Descargar CSV (.csv)", class = "btn-outline-secondary btn-sm")
+            downloadButton("btn_descargar_xlsx", "Excel (.xlsx)", class = "btn-success btn-sm me-2"),
+            downloadButton("btn_descargar_csv", "CSV (.csv)", class = "btn-outline-secondary btn-sm")
           )
         ),
-        DTOutput("tabla_extraida")
+        card_body(
+          padding = 1,
+          DTOutput("tabla_extraida")
+        )
       ),
       
-      # Detalles secundarios colapsados para no quitar visual a la tabla
-      accordion(
-        open = FALSE,
-        accordion_panel(
-          title = "Resumen de páginas detectadas en el PDF",
-          icon = icon("list"),
-          DTOutput("tabla_paginas")
+      # Dos ventanas fijas y compactas abajo (no le quitan espacio a la tabla)
+      layout_columns(
+        col_widths = c(4, 8),
+        card(
+          height = "230px",
+          card_header("Páginas Detectadas"),
+          card_body(
+            padding = 1,
+            style = "overflow-y: auto;",
+            DTOutput("tabla_paginas")
+          )
         ),
-        accordion_panel(
-          title = "Vista previa de texto crudo (Referencia)",
-          icon = icon("align-left"),
-          verbatimTextOutput("texto_crudo")
+        card(
+          height = "230px",
+          card_header("Lectura Cruda (Referencia fija)"),
+          card_body(
+            padding = 1,
+            style = "overflow-y: auto; font-size: 11px;",
+            verbatimTextOutput("texto_crudo")
+          )
         )
       )
     )
@@ -195,12 +207,12 @@ server <- function(input, output, session) {
       options = list(
         pageLength = 50,
         scrollX = TRUE,
-        scrollY = "55vh",
-        dom = "Bfrtip"
+        scrollY = "56vh",
+        scrollCollapse = TRUE,
+        dom = "frtip"
       )
     )
     
-    # Formatear columnas numéricas con separadores de miles
     cols_num <- names(df)[sapply(df, is.numeric)]
     if (length(cols_num) > 0) {
       dt <- dt %>% formatCurrency(cols_num, currency = "", digits = 0, mark = ".", dec.mark = ",")
@@ -213,7 +225,6 @@ server <- function(input, output, session) {
     info <- input$tabla_extraida_cell_edit
     df <- datos_tabla()
     
-    # Mapear índice de columna si las columnas Raw están ocultas
     col_target <- if (!input$mostrar_raw && all(c("Cuenta", "Col_A_Num", "Col_B_Num", "Col_C_Num") %in% names(df))) {
       c("Cuenta", "Col_A_Num", "Col_B_Num", "Col_C_Num")[info$col + 1]
     } else {
