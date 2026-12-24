@@ -1,3 +1,56 @@
+library(pdftools)
+library(tesseract)
+library(stringr)
+library(dplyr)
+
+#' Leer texto de todas las páginas (usa pdf_text si es digital o OCR si es escaneado)
+obtener_texto_pdf <- function(ruta_pdf, usar_ocr_forzado = FALSE) {
+  textos <- pdf_text(ruta_pdf)
+  n_pag <- length(textos)
+  motor_ocr <- NULL
+  
+  sapply(seq_len(n_pag), function(i) {
+    txt <- str_trim(textos[i])
+    
+    # Solo inicializar y ejecutar OCR si la página está vacía/escaneada o se forzó
+    if (usar_ocr_forzado || nchar(txt) < 80) {
+      if (is.null(motor_ocr)) {
+        idiomas <- tesseract_info()$available
+        idioma_sel <- if ("spa" %in% idiomas) "spa" else "eng"
+        if (idioma_sel != "spa") {
+          warning("Idioma 'spa' no instalado en tesseract; usando 'eng'. Ejecute tesseract::tesseract_download('spa').")
+        }
+        motor_ocr <<- tesseract(idioma_sel)
+      }
+      
+      img_path <- tempfile(fileext = ".png")
+      on.exit(unlink(img_path), add = TRUE)
+      pdf_convert(ruta_pdf, format = "png", pages = i, dpi = 300, filenames = img_path, verbose = FALSE)
+      return(ocr(img_path, engine = motor_ocr))
+    } else {
+      return(textos[i])
+    }
+  })
+}
+
+#' Limpiar y convertir strings numéricos financieros a numeric
+#' Maneja: (1.234), 1,234(), puntos o comas de miles y signos negativos
+limpiar_numero_fin <- function(x) {
+  if (is.null(x) || length(x) == 0) return(NA_real_)
+  x <- str_trim(as.character(x))
+  
+  es_negativo <- str_detect(x, "^\\(.*\\)$|\\(\\)$|^-")
+  x_limpio <- str_replace_all(x, "[^0-9.,]", "")
+  x_limpio[x_limpio == ""] <- NA_character_
+  
+  # Eliminar separadores de miles (puntos y comas)
+  x_num <- str_replace_all(x_limpio, "[.,]", "")
+  val <- suppressWarnings(as.numeric(x_num))
+  
+  val <- ifelse(!is.na(val) & es_negativo, -abs(val), val)
+  return(val)
+}
+
 #' Extraer únicamente las filas contables (sin títulos, subtítulos, pies de página ni firmas)
 extraer_tabla_pagina <- function(texto_pagina) {
   lineas <- str_split(texto_pagina, "\\n")[[1]]
@@ -5,7 +58,6 @@ extraer_tabla_pagina <- function(texto_pagina) {
   lineas <- str_squish(lineas)
   lineas <- lineas[lineas != ""]
   
-  # Patrones de texto que corresponden a encabezados, pies de página o firmas (ruido)
   patron_ruido <- paste0(
     "(?i)(",
     "expresados? en miles|cifras expresadas|salvo que se indique|",
@@ -22,20 +74,17 @@ extraer_tabla_pagina <- function(texto_pagina) {
   )
   
   filas <- lapply(lineas, function(ln) {
-    # 1. Saltar inmediatamente si coincide con ruido de encabezado/firma
     if (str_detect(ln, patron_ruido)) return(NULL)
     
     tokens <- str_split(ln, " ")[[1]]
     n_tok <- length(tokens)
     if (n_tok < 2) return(NULL)
     
-    # 2. Detectar tokens que son cifras financieras reales
     es_cifra <- sapply(tokens, function(tk) {
       str_detect(tk, "^\\(?-?[0-9][0-9.,]*\\)?$|^\\(?[0-9][0-9.,]*\\(\\)?$") &&
         !str_detect(tk, "^\\.$")
     })
     
-    # Recorrer de derecha a izquierda para capturar hasta 3 columnas numéricas
     idx_valores <- integer(0)
     for (i in seq(n_tok, 1, by = -1)) {
       if (es_cifra[i]) {
@@ -48,7 +97,6 @@ extraer_tabla_pagina <- function(texto_pagina) {
     
     if (length(idx_valores) == 0) return(NULL)
     
-    # 3. Separar el nombre de la cuenta
     primer_idx <- idx_valores[1]
     cuenta <- if (primer_idx > 1) {
       paste(tokens[1:(primer_idx - 1)], collapse = " ")
@@ -56,14 +104,10 @@ extraer_tabla_pagina <- function(texto_pagina) {
       ""
     }
     
-    # Quitar números de nota pegados al final del nombre de la cuenta
     cuenta <- str_trim(str_remove(cuenta, "\\s+\\d{1,3}(\\s+\\d{1,3})*$"))
-    # Quitar signos sueltos al inicio/final
     cuenta <- str_trim(str_remove_all(cuenta, "^[^A-Za-zÁÉÍÓÚáéíóúÑñ]+|[:;|]+$"))
-    
     if (nchar(cuenta) < 3) return(NULL)
     
-    # 4. Alinear valores a la derecha
     vals <- tokens[idx_valores]
     v3 <- vals[length(vals)]
     v2 <- if (length(vals) >= 2) vals[length(vals) - 1] else NA_character_
@@ -73,7 +117,6 @@ extraer_tabla_pagina <- function(texto_pagina) {
     n2 <- limpiar_numero_fin(v2)
     n3 <- limpiar_numero_fin(v3)
     
-    # 5. Filtrar filas que solo contienen años (ej. fila "Notas 2025 2024")
     nums_presentes <- c(n1, n2, n3)
     nums_presentes <- nums_presentes[!is.na(nums_presentes)]
     if (length(nums_presentes) == 0) return(NULL)
@@ -96,7 +139,9 @@ extraer_tabla_pagina <- function(texto_pagina) {
   if (nrow(resultado) == 0) {
     return(data.frame(
       Cuenta = "No se detectaron cuentas contables en esta página",
-      Col_A_Num = NA_real_, Col_B_Num = NA_real_, Col_C_Num = NA_real_
+      Col_A_Raw = NA_character_, Col_B_Raw = NA_character_, Col_C_Raw = NA_character_,
+      Col_A_Num = NA_real_, Col_B_Num = NA_real_, Col_C_Num = NA_real_,
+      stringsAsFactors = FALSE
     ))
   }
   
